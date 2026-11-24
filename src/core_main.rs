@@ -157,6 +157,21 @@ pub fn core_main() -> Option<CoreMainAction> {
             return None;
         }
     }
+    // Режим помощника из командной строки: позволяет запустить диагностику и
+    // починку без графического интерфейса. Собирается только вместе с
+    // помощником, поэтому обычная сборка остаётся прежней.
+    // Проверяются все ключи помощника, а не только --ai: иначе --ai-run и
+    // --ai-list открывали бы окно вместо работы, хотя они обещаны в справке.
+    #[cfg(feature = "ai-assistant")]
+    if args.first().is_some_and(|arg| {
+        matches!(
+            arg.as_str(),
+            "--ai" | "--ai-run" | "--ai-list" | "--ai-repair" | "--ai-mode"
+        )
+    }) {
+        crate::ai::cli::run_from_args(&args);
+        return None;
+    }
     #[cfg(windows)]
     {
         _is_quick_support |= !crate::platform::is_installed()

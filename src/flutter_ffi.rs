@@ -83,6 +83,18 @@ fn initialize(app_dir: &str, custom_client_config: &str) {
     {
         // core_main's init_log does not work for flutter since it is only applied to its load_library in main.c
         hbb_common::init_log(false, "flutter_ffi");
+        // Сборка с помощником носит собственное имя, чтобы её можно было
+        // установить рядом с обычной версией: так различаются папка установки,
+        // служба Windows, схема URI, ярлыки и запись в списке программ.
+        // Обычная сборка эту ветку не выполняет — поведение прежнее.
+        #[cfg(feature = "ai-assistant")]
+        {
+            if let Ok(mut name) = hbb_common::config::APP_NAME.write() {
+                if name.as_str() == "JTEK-Remote" {
+                    *name = "JTEK-Remote-AI".to_owned();
+                }
+            }
+        }
     }
 }
 
@@ -3182,4 +3194,95 @@ pub mod server_side {
     ) -> jboolean {
         jboolean::from(crate::server::is_clipboard_service_ok())
     }
+}
+
+// --- Помощник: точки входа для интерфейса ---
+//
+// Кодогенерация моста смотрит только этот файл и запускается БЕЗ дополнительных
+// возможностей сборки, поэтому эти функции не закрыты #[cfg]: иначе генерация их
+// не увидела бы, и Dart-слой не собрался бы.
+// Предлагается ли помощник пользователю, решает возможность ai-assistant, а
+// сообщает об этом признак offered в ai_status. Пока он false, интерфейс не
+// показывает панель, а помощник ничего не делает: он не обращается к сети и не
+// выполняет команд, пока в настройках не задана модель.
+// Логика помощника остаётся в ai/ffi.rs.
+
+pub fn ai_status() -> String {
+    crate::ai::ffi::ai_status()
+}
+
+pub fn ai_providers() -> String {
+    crate::ai::ffi::ai_providers()
+}
+
+pub fn ai_set_key(preset_id: String, key: String) -> String {
+    crate::ai::ffi::ai_set_key(preset_id, key)
+}
+
+pub fn ai_remove_key(preset_id: String) -> String {
+    crate::ai::ffi::ai_remove_key(preset_id)
+}
+
+pub fn ai_keys_overview() -> String {
+    crate::ai::ffi::ai_keys_overview()
+}
+
+pub fn ai_ownership_notice(preset_id: String) -> String {
+    crate::ai::ffi::ai_ownership_notice(preset_id)
+}
+
+pub fn ai_start(complaint: String) -> String {
+    crate::ai::ffi::ai_start(complaint)
+}
+
+pub fn ai_accept_findings(responses_json: String) -> String {
+    crate::ai::ffi::ai_accept_findings(responses_json)
+}
+
+pub fn ai_prepare_repair(tool: String, approved: bool) -> String {
+    crate::ai::ffi::ai_prepare_repair(tool, approved)
+}
+
+pub fn ai_accept_repair(response_json: String) -> String {
+    crate::ai::ffi::ai_accept_repair(response_json)
+}
+
+pub fn ai_suggestions() -> String {
+    crate::ai::ffi::ai_suggestions()
+}
+
+pub fn ai_reset() {
+    crate::ai::ffi::ai_reset();
+}
+
+pub fn ai_tools(mode: String) -> String {
+    crate::ai::ffi::ai_tools(mode)
+}
+
+pub fn ai_voice_enable(enabled: bool) -> String {
+    crate::ai::ffi::ai_voice_enable(enabled)
+}
+
+pub fn ai_voice_start() -> String {
+    crate::ai::ffi::ai_voice_start()
+}
+
+pub fn ai_voice_stop() -> String {
+    crate::ai::ffi::ai_voice_stop()
+}
+
+pub fn ai_voice_finish(text: String, confidence: f64) -> String {
+    crate::ai::ffi::ai_voice_finish(text, confidence)
+}
+
+pub fn ai_voice_fail() -> String {
+    crate::ai::ffi::ai_voice_fail()
+}
+
+pub fn ai_voice_state() -> String {
+    crate::ai::ffi::ai_voice_state()
+}
+
+pub fn ai_voice_notice() -> String {
+    crate::ai::ffi::ai_voice_notice()
 }

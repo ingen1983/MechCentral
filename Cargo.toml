@@ -46,6 +46,11 @@ unix-file-copy-paste = [
     "clipboard/unix-file-copy-paste",
 ]
 screencapturekit = ["cpal/screencapturekit"]
+# ИИ-помощник: диагностика и устранение неисправностей Windows.
+# Выключен по умолчанию, поэтому обычная сборка JTEK-Remote остаётся прежней
+# удалённой программой без помощника. Версия с ИИ собирается с этой
+# возможностью включённой.
+ai-assistant = []
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 

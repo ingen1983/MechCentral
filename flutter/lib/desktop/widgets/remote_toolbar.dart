@@ -445,6 +445,10 @@ class RemoteToolbar extends StatefulWidget {
   final Function(int) onEnterOrLeaveImageCleaner;
   final Function(VoidCallback) setRemoteState;
 
+  /// Открывает панель помощника. Необязательный: если не передан, кнопка
+  /// помощника не показывается — так сборка без помощника остаётся прежней.
+  final VoidCallback? onOpenAssistant;
+
   RemoteToolbar({
     Key? key,
     required this.id,
@@ -453,6 +457,7 @@ class RemoteToolbar extends StatefulWidget {
     required this.onEnterOrLeaveImageSetter,
     required this.onEnterOrLeaveImageCleaner,
     required this.setRemoteState,
+    this.onOpenAssistant,
   }) : super(key: key);
 
   @override

@@ -34,6 +34,21 @@ pub const OPTION_ALLOW_AUTO_UPDATE: &str = "allow-auto-update";
 pub const OPTION_SYNC_AB_WITH_RECENT_SESSIONS: &str = "sync-ab-with-recent-sessions";
 pub const OPTION_SYNC_AB_TAGS: &str = "sync-ab-tags";
 pub const OPTION_FILTER_AB_BY_INTERSECTION: &str = "filter-ab-by-intersection";
+/// Режим ИИ-помощника: выключен, только совет или автопочинка.
+pub const OPTION_AI_MODE: &str = "ai-mode";
+/// Вид поставщика модели: выключен, локальная или внешняя.
+pub const OPTION_AI_PROVIDER: &str = "ai-provider";
+/// Базовый адрес OpenAI-совместимой точки модели.
+pub const OPTION_AI_BASE_URL: &str = "ai-base-url";
+/// Имя модели.
+pub const OPTION_AI_MODEL: &str = "ai-model";
+/// Ключ доступа к внешнему сервису; в интерфейсе показывается скрытым.
+pub const OPTION_AI_API_KEY: &str = "ai-api-key";
+/// Набор ключей пользователя по сервисам; хранится в зашифрованном виде
+/// средствами самой конфигурации.
+pub const OPTION_AI_KEYS: &str = "ai-keys";
+/// Признак согласия отправлять данные за пределы устройства.
+pub const OPTION_AI_ALLOW_REMOTE: &str = "ai-allow-remote";
 pub const OPTION_ACCESS_MODE: &str = "access-mode";
 pub const OPTION_ENABLE_KEYBOARD: &str = "enable-keyboard";
 pub const OPTION_ENABLE_CLIPBOARD: &str = "enable-clipboard";

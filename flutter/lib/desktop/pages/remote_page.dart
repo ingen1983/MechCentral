@@ -21,6 +21,8 @@ import '../../models/shortcut_model.dart';
 import '../../common/shared_state.dart';
 import '../../utils/image.dart';
 import '../widgets/remote_toolbar.dart';
+import '../widgets/ai_assistant_panel.dart';
+import '../../models/ai_model.dart';
 import '../widgets/kb_layout_type_chooser.dart';
 import '../widgets/tabbar_widget.dart';
 import 'macos_full_screen_focus_recovery.dart';
@@ -90,6 +92,12 @@ class _RemotePageState extends State<RemotePage>
   Timer? _timer;
   String keyboardMode = "legacy";
   bool _isWindowBlur = false;
+  // Показывать ли панель помощника. По умолчанию скрыта: она не должна
+  // закрывать экран, пока пользователь сам её не откроет.
+  bool _showAiPanel = false;
+  // Доступен ли помощник в этой сборке: проверяется один раз при открытии
+  // сессии. В сборке без помощника кнопка не появляется.
+  bool _aiAvailable = false;
   // Known macOS remote-input trade-offs (kept simple intentionally):
   // 1. Dialogs rely on FocusNode loss plus middleBlocked, not mirrored dialog
   //    state. Reproduce: activate remote input, open a dialog, then type.
@@ -157,6 +165,13 @@ class _RemotePageState extends State<RemotePage>
           widget.tabController?.state.listen(_onMacOSTabStateChanged);
     }
     Get.put<FFI>(_ffi, tag: widget.id);
+    // Проверяем доступность помощника один раз: в сборке без него кнопка не
+    // появляется вовсе. Проверка асинхронная и не задерживает подключение.
+    AiBridge.isAvailable().then((available) {
+      if (mounted && available != _aiAvailable) {
+        setState(() => _aiAvailable = available);
+      }
+    });
     _ffi.imageModel.addCallbackOnFirstImage((String peerId) {
       _ffi.canvasModel.activateLocalCursor();
       showKBLayoutTypeChooserIfNeeded(
@@ -726,6 +741,10 @@ class _RemotePageState extends State<RemotePage>
             }
           },
           setRemoteState: setState,
+          // Панель помощника доступна, только если он собран в этой сборке.
+          onOpenAssistant: _aiAvailable
+              ? () => setState(() => _showAiPanel = !_showAiPanel)
+              : null,
         );
 
     bodyWidget() {
@@ -792,6 +811,16 @@ class _RemotePageState extends State<RemotePage>
               _ffi.ffiModel.pi.isSet.isFalse ? emptyOverlay() : Offstage(),
             ],
           ),
+          // Панель помощника: показывается по кнопке и не мешает работе,
+          // когда скрыта. Если помощник выключен в сборке, панель не
+          // открывается — доступность проверяется при первом нажатии.
+          if (_showAiPanel)
+            Positioned(
+              top: 0,
+              right: 0,
+              bottom: 0,
+              child: AiAssistantPanel(key: const Key('ai-assistant-panel')),
+            ),
         ],
       );
     }

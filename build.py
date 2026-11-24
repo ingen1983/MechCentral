@@ -130,6 +130,14 @@ def make_parser():
         help='Enable feature vram, only available on windows now.'
     )
     parser.add_argument(
+        '--ai-assistant',
+        dest='ai_assistant',
+        action='store_true',
+        help='Enable the AI assistant: the build can diagnose and fix common '
+             'Windows problems. Also changes the app name so both versions can '
+             'be installed side by side.'
+    )
+    parser.add_argument(
         '--portable',
         action='store_true',
         help='Build windows portable'
@@ -318,6 +326,11 @@ def get_features(args):
         features.append('hwcodec')
     if args.vram:
         features.append('vram')
+    if args.ai_assistant:
+        # ИИ-помощник: из одной кодовой базы собираются две программы —
+        # обычный удалённый доступ и версия, которая сама устраняет неисправности.
+        # Возможность влияет и на имя приложения, чтобы версии не конфликтовали.
+        features.append('ai-assistant')
     if args.flutter:
         features.append('flutter')
     if args.unix_file_copy_paste:

@@ -74,6 +74,13 @@ pub mod clipboard_file;
 
 pub mod privacy_mode;
 
+// Помощник компилируется всегда: кодогенерация моста читает flutter_ffi.rs без
+// дополнительных возможностей, поэтому скрытые за #[cfg] функции она бы не
+// увидела и интерфейс не собрался бы. Предлагается ли помощник пользователю,
+// решает возможность ai-assistant, а работает он только после настройки модели.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub mod ai;
+
 #[cfg(windows)]
 pub mod virtual_display_manager;
 

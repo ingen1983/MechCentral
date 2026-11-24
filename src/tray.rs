@@ -80,6 +80,12 @@ fn make_tray() -> hbb_common::ResultType<()> {
     } else {
         tray_menu.append_items(&[&open_i]).ok();
     }
+    // Пользователи жаловались, что закрыть программу можно только через
+    // диспетчер задач: в меню был лишь пункт, удаляющий службу (upstream
+    // issue #16842). «Выход» закрывает окно и значок, не затрагивая
+    // установленную службу.
+    let exit_i = MenuItem::new(translate("Exit".to_owned()), true, None);
+    tray_menu.append_items(&[&exit_i]).ok();
     let tooltip = |count: usize| {
         if count == 0 {
             format!(
@@ -188,6 +194,18 @@ fn make_tray() -> hbb_common::ResultType<()> {
         }
 
         if let Ok(event) = menu_channel.try_recv() {
+            // Проверяется первым: «Выход» должен работать и тогда, когда
+            // пункт удаления службы скрыт настройкой.
+            if event.id == exit_i.id() {
+                #[cfg(windows)]
+                let _ = _tray_icon
+                    .lock()
+                    .unwrap()
+                    .as_mut()
+                    .map(|t| t.set_visible(false));
+                *control_flow = ControlFlow::Exit;
+                return;
+            }
             if let Some(quit_i) = &quit_i {
                 if event.id == quit_i.id() {
                     /* failed in windows, seems no permission to check system process
