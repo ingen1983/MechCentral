@@ -37,7 +37,7 @@ env:
   VCPKG_COMMIT_ID: "9e593bb18ea69cc5095e012465dcd675a822ed0d"
   VCPKG_CMAKE_VERSION: "4.3.0"
   ARMV7_VCPKG_COMMIT_ID: "6f29f12e82a8293156836ad81cc9bf5af41fe836" # 2025.01.13, got "/opt/artifacts/vcpkg/vcpkg: No such file or directory" with latest version
-  VERSION: "1.5.1"
+  VERSION: "1.5.4"
   NDK_VERSION: "r28c"
   #signing keys env variable checks
   ANDROID_SIGNING_KEY: "${{ secrets.ANDROID_SIGNING_KEY }}"
@@ -77,14 +77,9 @@ jobs:
         job:
           # - { target: i686-pc-windows-msvc        , os: windows-2022                  }
           # - { target: x86_64-pc-windows-gnu       , os: windows-2022                  }
-          #
-          # Из одной кодовой базы собираются ДВА клиента:
-          #   JTEK-Remote     — удалённый доступ (эта запись);
-          #   JTEK-Remote-AI  — то же плюс помощник, который сам устраняет
-          #                     неисправности (следующая запись).
-          # Различие задаётся возможностью ai-assistant: она добавляет код
-          # помощника, показывает его в интерфейсе и меняет имя приложения,
-          # чтобы обе программы можно было установить рядом.
+          # Клиент JTEK-Remote: удалённый доступ к своему серверу.
+          # Сборка одна: вариант с ИИ-помощником остался на ветке 1.5.1,
+          # в 1.5.4 его кода нет.
           - {
               target: x86_64-pc-windows-msvc,
               os: windows-2022,
@@ -95,17 +90,6 @@ jobs:
               release-suffix: "",
               msi-app-name: "RustDesk",
               msi-dist: "../../rustdesk",
-            }
-          - {
-              target: x86_64-pc-windows-msvc,
-              os: windows-2022,
-              arch: x86_64,
-              flutter-arch: x64,
-              vcpkg-triplet: x64-windows-static,
-              build-args: "--vram --ai-assistant",
-              release-suffix: "-ai",
-              msi-app-name: "JTEK-Remote-AI",
-              msi-dist: "../../rustdesk-msi-app",
             }
     steps:
       - name: Export GitHub Actions cache environment variables
@@ -354,10 +338,8 @@ jobs:
 
       - name: Rename app for msi
         # Установщик ставит приложение как <Product>.exe, а сборка Flutter всегда даёт
-        # rustdesk.exe. Обычной версии переименование не нужно (Windows не различает
-        # регистр, RustDesk.exe и rustdesk.exe — один файл), а версии с помощником
-        # нужно: её продукт называется JTEK-Remote-AI, и без копии установщик
-        # не нашёл бы программу.
+        # rustdesk.exe. Нашей сборке переименование не нужно: продукт называется
+        # RustDesk (Windows не различает регистр), и установщик находит программу.
         if: env.UPLOAD_ARTIFACT == 'true' && matrix.job.msi-app-name != 'RustDesk'
         shell: bash
         run: |

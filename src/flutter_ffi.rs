@@ -41,6 +41,8 @@ lazy_static::lazy_static! {
 }
 
 fn initialize(app_dir: &str, custom_client_config: &str) {
+    // On mobile `global_init` below comes after the custom client's signature is verified.
+    crate::common::init_sodium();
     flutter::async_tasks::start_flutter_async_runner();
     // `APP_DIR` is set in `main_get_data_dir_ios()` on iOS.
     #[cfg(not(target_os = "ios"))]
@@ -83,18 +85,6 @@ fn initialize(app_dir: &str, custom_client_config: &str) {
     {
         // core_main's init_log does not work for flutter since it is only applied to its load_library in main.c
         hbb_common::init_log(false, "flutter_ffi");
-        // Сборка с помощником носит собственное имя, чтобы её можно было
-        // установить рядом с обычной версией: так различаются папка установки,
-        // служба Windows, схема URI, ярлыки и запись в списке программ.
-        // Обычная сборка эту ветку не выполняет — поведение прежнее.
-        #[cfg(feature = "ai-assistant")]
-        {
-            if let Ok(mut name) = hbb_common::config::APP_NAME.write() {
-                if name.as_str() == "JTEK-Remote" {
-                    *name = "JTEK-Remote-AI".to_owned();
-                }
-            }
-        }
     }
 }
 
@@ -172,6 +162,7 @@ pub fn session_add_sync(
     password: String,
     is_shared_password: bool,
     conn_token: Option<String>,
+    login_method: String,
 ) -> SyncReturn<String> {
     let add_res = session_add(
         &session_id,
@@ -186,6 +177,7 @@ pub fn session_add_sync(
         password,
         is_shared_password,
         conn_token,
+        &login_method,
     );
     // We can't put the remove call together with `std::env::var("IS_TERMINAL_ADMIN")`.
     // Because there are some `bail!` in `session_add()`, we must make sure `IS_TERMINAL_ADMIN` is removed at last.
@@ -2624,17 +2616,6 @@ pub fn is_support_multi_ui_session(version: String) -> SyncReturn<bool> {
     SyncReturn(crate::common::is_support_multi_ui_session(&version))
 }
 
-pub fn is_selinux_enforcing() -> SyncReturn<bool> {
-    #[cfg(target_os = "linux")]
-    {
-        SyncReturn(crate::platform::linux::is_selinux_enforcing())
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        SyncReturn(false)
-    }
-}
-
 pub fn main_default_privacy_mode_impl() -> SyncReturn<String> {
     SyncReturn(crate::privacy_mode::DEFAULT_PRIVACY_MODE_IMPL.to_owned())
 }
@@ -2787,6 +2768,12 @@ pub fn main_get_common(key: String) -> String {
         #[cfg(target_os = "windows")]
         return crate::platform::is_win_10_or_greater().to_string();
         #[cfg(not(target_os = "windows"))]
+        return false.to_string();
+    } else if key == "is-drm-capture-supported" {
+        // The bundled libdrmtap may not load (a glibc older than its build): then DRM cannot work.
+        #[cfg(all(target_os = "linux", feature = "drm"))]
+        return scrap::drmtap_dl::get().is_some().to_string();
+        #[cfg(not(all(target_os = "linux", feature = "drm")))]
         return false.to_string();
     } else if key == "transfer-job-id" {
         return base::fs::get_next_job_id().to_string();
@@ -3065,6 +3052,8 @@ pub fn session_get_common(
     if let Some(s) = sessions::get_session_by_session_id(&session_id) {
         let v = if key == "is_screenshot_supported" {
             s.is_screenshot_supported().to_string()
+        } else if key == "login_method" {
+            s.lc.read().unwrap().get_login_method().to_owned()
         } else {
             "".to_owned()
         };
@@ -3095,6 +3084,8 @@ pub mod server_side {
         custom_client_config: JString,
     ) {
         log::debug!("startServer from jvm");
+        // Started at boot, the service runs without the Flutter side and its `initialize`.
+        crate::common::init_sodium();
         let mut env = env;
         if let Ok(app_dir) = env.get_string(&app_dir) {
             *config::APP_DIR.write().unwrap() = app_dir.into();
@@ -3194,95 +3185,22 @@ pub mod server_side {
     ) -> jboolean {
         jboolean::from(crate::server::is_clipboard_service_ok())
     }
-}
 
-// --- Помощник: точки входа для интерфейса ---
-//
-// Кодогенерация моста смотрит только этот файл и запускается БЕЗ дополнительных
-// возможностей сборки, поэтому эти функции не закрыты #[cfg]: иначе генерация их
-// не увидела бы, и Dart-слой не собрался бы.
-// Предлагается ли помощник пользователю, решает возможность ai-assistant, а
-// сообщает об этом признак offered в ai_status. Пока он false, интерфейс не
-// показывает панель, а помощник ничего не делает: он не обращается к сети и не
-// выполняет команд, пока в настройках не задана модель.
-// Логика помощника остаётся в ai/ffi.rs.
-
-pub fn ai_status() -> String {
-    crate::ai::ffi::ai_status()
-}
-
-pub fn ai_providers() -> String {
-    crate::ai::ffi::ai_providers()
-}
-
-pub fn ai_set_key(preset_id: String, key: String) -> String {
-    crate::ai::ffi::ai_set_key(preset_id, key)
-}
-
-pub fn ai_remove_key(preset_id: String) -> String {
-    crate::ai::ffi::ai_remove_key(preset_id)
-}
-
-pub fn ai_keys_overview() -> String {
-    crate::ai::ffi::ai_keys_overview()
-}
-
-pub fn ai_ownership_notice(preset_id: String) -> String {
-    crate::ai::ffi::ai_ownership_notice(preset_id)
-}
-
-pub fn ai_start(complaint: String) -> String {
-    crate::ai::ffi::ai_start(complaint)
-}
-
-pub fn ai_accept_findings(responses_json: String) -> String {
-    crate::ai::ffi::ai_accept_findings(responses_json)
-}
-
-pub fn ai_prepare_repair(tool: String, approved: bool) -> String {
-    crate::ai::ffi::ai_prepare_repair(tool, approved)
-}
-
-pub fn ai_accept_repair(response_json: String) -> String {
-    crate::ai::ffi::ai_accept_repair(response_json)
-}
-
-pub fn ai_suggestions() -> String {
-    crate::ai::ffi::ai_suggestions()
-}
-
-pub fn ai_reset() {
-    crate::ai::ffi::ai_reset();
-}
-
-pub fn ai_tools(mode: String) -> String {
-    crate::ai::ffi::ai_tools(mode)
-}
-
-pub fn ai_voice_enable(enabled: bool) -> String {
-    crate::ai::ffi::ai_voice_enable(enabled)
-}
-
-pub fn ai_voice_start() -> String {
-    crate::ai::ffi::ai_voice_start()
-}
-
-pub fn ai_voice_stop() -> String {
-    crate::ai::ffi::ai_voice_stop()
-}
-
-pub fn ai_voice_finish(text: String, confidence: f64) -> String {
-    crate::ai::ffi::ai_voice_finish(text, confidence)
-}
-
-pub fn ai_voice_fail() -> String {
-    crate::ai::ffi::ai_voice_fail()
-}
-
-pub fn ai_voice_state() -> String {
-    crate::ai::ffi::ai_voice_state()
-}
-
-pub fn ai_voice_notice() -> String {
-    crate::ai::ffi::ai_voice_notice()
+    /// Keeps `enable-keyboard` in step with InputService when the Flutter UI is not running.
+    #[no_mangle]
+    pub unsafe extern "system" fn Java_ffi_FFI_setInputServiceOpen(
+        _env: JNIEnv,
+        _class: JClass,
+        open: jboolean,
+    ) {
+        // Config must not load before startServer sets APP_DIR; MainService syncs again after it.
+        if config::APP_DIR.read().unwrap().is_empty() {
+            return;
+        }
+        let key = super::keys::OPTION_ENABLE_KEYBOARD;
+        let value = if open == 0 { "N" } else { "Y" };
+        if let Err(e) = super::main_set_option(key.to_owned(), value.to_owned()) {
+            log::error!("Failed to sync input service state: {}", e);
+        }
+    }
 }

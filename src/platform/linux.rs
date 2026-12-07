@@ -2,6 +2,8 @@ use super::{gtk_sudo, CursorData, ResultType};
 use desktop::Desktop;
 pub use base::platform::linux::*;
 
+pub(crate) mod terminal;
+
 #[cfg(feature = "drm")]
 pub fn dispatch_wayland_display_probe() {
     use std::ffi::OsStr;
@@ -67,7 +69,11 @@ lazy_static::lazy_static! {
         let x11 = base::platform::linux::is_x11_or_headless();
         #[cfg(feature = "drm")]
         {
-            if x11 && !display_server_forced() && is_login_screen_wayland() {
+            if x11
+                && drm_capture_enabled()
+                && !display_server_forced()
+                && is_login_screen_wayland()
+            {
                 log::info!(
                     "drm: seat0 is a Wayland login screen that reads as x11 upstream; \
                      treating it as Wayland so the DRM path is not disabled at the one \
@@ -391,8 +397,135 @@ pub struct xcb_xfixes_get_cursor_image {
 
 #[inline]
 pub fn is_login_screen_wayland() -> bool {
-    let values = get_values_of_seat0_with_gdm_wayland(&[0, 2]);
+    let values = get_values_of_seat0_with_gdm_wayland(&[0, 2, 1]);
+    #[cfg(feature = "drm")]
+    if drm_capture_enabled() && is_wayland_tty_greeter(&values[0], &values[2]) {
+        return true;
+    }
     is_gdm_user(&values[1]) && get_display_server_of_session(&values[0]) == DISPLAY_SERVER_WAYLAND
+}
+
+/// greetd starts its greeter with no `XDG_SESSION_TYPE`, so logind records the session as
+/// `Type=tty` whatever the greeter draws with, and the display server then reads as x11. A greeter
+/// whose user has a compositor socket is a Wayland login screen all the same (cosmic-greeter,
+/// gtkgreet, ReGreet, ...); a console greeter (tuigreet, agreety) has none and is left as it was.
+/// A display server forced to x11 keeps the greeter on the x11 path, as `adopt_wayland_tty_greeter`
+/// does, so the login gate does not refuse a greeter the service serves over X11.
+#[cfg(feature = "drm")]
+fn is_wayland_tty_greeter(sid: &str, uid: &str) -> bool {
+    std::env::var("RUSTDESK_FORCED_DISPLAY_SERVER").as_deref() != Ok(DISPLAY_SERVER_X11)
+        && has_wayland_socket(uid)
+        && is_tty_greeter_session(sid)
+}
+
+#[cfg(feature = "drm")]
+fn is_tty_greeter_session(sid: &str) -> bool {
+    if sid.is_empty() {
+        return false;
+    }
+    let failure = match Command::new(CMD_LOGINCTL.as_str())
+        .args(["show-session", "-p", "Class", "-p", "Type", sid])
+        .output()
+    {
+        Ok(output) if output.status.success() => {
+            return is_tty_greeter_props(&String::from_utf8_lossy(&output.stdout));
+        }
+        Ok(output) => output.status.to_string(),
+        Err(err) => err.to_string(),
+    };
+    hbb_common::throttled_log!(
+        Duration::from_secs(60),
+        info,
+        "loginctl show-session {sid} failed ({failure}); not taken for a greetd greeter"
+    );
+    false
+}
+
+#[cfg(any(feature = "drm", test))]
+fn is_tty_greeter_props(props: &str) -> bool {
+    let has = |prop: &str| props.lines().any(|line| line.trim() == prop);
+    has("Class=greeter") && has("Type=tty")
+}
+
+/// Derived from the uid, not `XDG_RUNTIME_DIR`: the root service is given no such variable.
+#[cfg(feature = "drm")]
+fn has_wayland_socket(uid: &str) -> bool {
+    !uid.is_empty()
+        && uid.bytes().all(|b| b.is_ascii_digit())
+        && dir_has_wayland_socket(Path::new(&format!("/run/user/{uid}")))
+}
+
+#[cfg(any(feature = "drm", test))]
+fn dir_has_wayland_socket(dir: &Path) -> bool {
+    use std::os::unix::fs::FileTypeExt;
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        // Expected until logind has created the runtime directory.
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return false,
+        Err(err) => {
+            hbb_common::throttled_log!(
+                Duration::from_secs(60),
+                info,
+                "Could not read {}: {err}; not taken for a greetd greeter",
+                dir.display()
+            );
+            return false;
+        }
+    };
+    entries.flatten().any(|entry| {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        name.starts_with("wayland-")
+            && !name.ends_with(".lock")
+            && entry.file_type().map_or(false, |t| t.is_socket())
+    })
+}
+
+#[cfg(test)]
+mod tty_greeter_tests {
+    use super::*;
+
+    #[test]
+    fn a_greetd_greeter_running_a_compositor_is_a_wayland_login_screen() {
+        // What `loginctl show-session -p Class -p Type` prints for cosmic-greeter under greetd.
+        assert!(is_tty_greeter_props("Type=tty\nClass=greeter\n"));
+        assert!(!is_tty_greeter_props("Type=tty\nClass=user\n"));
+        assert!(!is_tty_greeter_props("Type=wayland\nClass=greeter\n"));
+
+        let dir = std::env::temp_dir().join(format!("rustdesk-tty-greeter-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("wayland-1.lock"), b"").unwrap();
+        assert!(
+            !dir_has_wayland_socket(&dir),
+            "a console greeter runs no compositor"
+        );
+        let _listener = std::os::unix::net::UnixListener::bind(dir.join("wayland-1")).unwrap();
+        assert!(dir_has_wayland_socket(&dir));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// The root service sets this for a greeter `--server`: that process reads the greeter account's
+/// config, which has not synced from root yet when `IS_X11` is computed.
+#[cfg(feature = "drm")]
+pub(crate) const ENV_DRM_CAPTURE: &str = "RUSTDESK_DRM_CAPTURE";
+
+/// DRM capture is compiled in and `allow-drm-capture` is on. While it is off, the drm paths in
+/// this crate run as a build without it. The Wayland enumeration in `base` and `scrap` does not
+/// read it: with no compositor named in the environment it probes the seat's socket and backs
+/// off after a failure, and it logs an enumeration failure once until the next success.
+pub fn drm_capture_enabled() -> bool {
+    #[cfg(feature = "drm")]
+    {
+        use base::config::keys::OPTION_ALLOW_DRM_CAPTURE;
+        std::env::var(ENV_DRM_CAPTURE).as_deref() == Ok("Y")
+            || Config::get_bool_option(OPTION_ALLOW_DRM_CAPTURE)
+    }
+    #[cfg(not(feature = "drm"))]
+    {
+        false
+    }
 }
 
 /// An explicit `RUSTDESK_FORCED_DISPLAY_SERVER` is an operator override, and the root service
@@ -607,7 +740,17 @@ pub fn get_cursor() -> ResultType<Option<u64>> {
                 unsafe {
                     let img = XFixesGetCursorImage(*d);
                     if !img.is_null() {
-                        res = Some((*img).cursor_serial as u64);
+                        // Hidden X11 cursors must leave the controller's previous shape visible.
+                        let count = (*img).width as usize * (*img).height as usize;
+                        if count != 0
+                            && !(*img).pixels.is_null()
+                            && cursor_image_has_visible_pixels(std::slice::from_raw_parts(
+                                (*img).pixels,
+                                count,
+                            ))
+                        {
+                            res = Some((*img).cursor_serial as u64);
+                        }
                         XFree(img as _);
                     }
                 }
@@ -615,6 +758,26 @@ pub fn get_cursor() -> ResultType<Option<u64>> {
         }
     });
     Ok(res)
+}
+
+fn cursor_image_has_visible_pixels(pixels: &[c_long]) -> bool {
+    pixels.iter().any(|&p| ((p >> 24) & 0xff) != 0)
+}
+
+#[cfg(test)]
+mod cursor_image_tests {
+    use super::{c_long, cursor_image_has_visible_pixels};
+
+    #[test]
+    fn only_nonzero_alpha_makes_a_cursor_visible() {
+        assert!(!cursor_image_has_visible_pixels(&[]));
+        assert!(!cursor_image_has_visible_pixels(&[0, 0x00ff_ffff]));
+        assert!(cursor_image_has_visible_pixels(&[0, 0x0100_0000]));
+        let opaque = 0xff00_0000_u32;
+        assert!(cursor_image_has_visible_pixels(&[opaque as c_long]));
+        // 64-bit Xlib sign-extends each 32-bit pixel, so an opaque pixel arrives negative.
+        assert!(cursor_image_has_visible_pixels(&[opaque as i32 as c_long]));
+    }
 }
 
 pub fn get_cursor_data(hcursor: u64) -> ResultType<CursorData> {
@@ -928,9 +1091,16 @@ mod audio_latency_env_tests {
     }
 }
 
+const LOGIND_SESSION_ARG: &str = "--logind-session=";
+
 #[inline]
 fn try_start_server_(desktop: Option<&Desktop>) -> ResultType<Option<Child>> {
-    match desktop {
+    let session = desktop
+        .map_or(Some(""), Desktop::root_server_session)
+        .map(|id| format!("{LOGIND_SESSION_ARG}{id}"));
+    let mut args = vec!["--server"];
+    args.extend(session.as_deref());
+    match desktop.filter(|desktop| !desktop.uses_service_environment()) {
         Some(desktop) => {
             let mut envs = vec![];
             if !desktop.display.is_empty() {
@@ -960,23 +1130,32 @@ fn try_start_server_(desktop: Option<&Desktop>) -> ResultType<Option<Child>> {
             }
 
             append_audio_latency_envs(&mut envs, |key| std::env::var(key).ok());
+            #[cfg(feature = "drm")]
+            if desktop.is_login_wayland() && drm_capture_enabled() {
+                envs.push((ENV_DRM_CAPTURE, "Y".to_owned()));
+            }
 
             envs.push((
                 "TERM",
                 get_cur_term(&desktop.uid).unwrap_or_else(|| suggest_best_term()),
             ));
             run_as_user(
-                vec!["--server"],
+                args,
                 Some((desktop.uid.clone(), desktop.username.clone())),
                 envs,
             )
         }
-        None => Ok(Some(crate::run_me(vec!["--server"])?)),
+        None => Ok(Some(crate::run_me(args)?)),
     }
 }
 
 #[inline]
 fn start_server(desktop: Option<&Desktop>, server: &mut Option<Child>) {
+    // should_start_server checked before force_stop_server() and the DRM greeter grace, so a
+    // sleep requested in between would otherwise still get a --server.
+    if is_system_preparing_for_sleep() {
+        return;
+    }
     match try_start_server_(desktop) {
         Ok(ps) => *server = ps,
         Err(err) => {
@@ -1110,8 +1289,45 @@ fn should_start_server(
     } else {
         start_new = true;
     }
+    if start_new && is_system_preparing_for_sleep() {
+        start_new = false;
+    }
     *cm0 = cm;
     start_new
+}
+
+// A --server started while the system enters sleep probes the GPU encoders, and NVENC init during
+// suspend entry can hang the NVIDIA driver (#17208). logind keeps PreparingForSleep set from the
+// sleep request until the system has resumed, so the start is retried by the loop after wake.
+fn is_system_preparing_for_sleep() -> bool {
+    use dbus::blocking::{stdintf::org_freedesktop_dbus::Properties, Connection};
+    let preparing = Connection::new_system().and_then(|conn| {
+        conn.with_proxy(
+            "org.freedesktop.login1",
+            "/org/freedesktop/login1",
+            Duration::from_secs(1),
+        )
+        .get::<bool>("org.freedesktop.login1.Manager", "PreparingForSleep")
+    });
+    match preparing {
+        Ok(true) => {
+            hbb_common::throttled_log!(
+                Duration::from_secs(60),
+                info,
+                "system is preparing for sleep; --server starts after wake"
+            );
+            true
+        }
+        Ok(false) => false,
+        Err(err) => {
+            hbb_common::throttled_log!(
+                Duration::from_secs(600),
+                warn,
+                "failed to read logind PreparingForSleep: {err}"
+            );
+            false
+        }
+    }
 }
 
 // to-do: stop_server(&mut user_server); may not stop child correctly
@@ -1130,29 +1346,6 @@ pub fn start_os_service() {
         allow_err!(crate::ipc::start(crate::POSTFIX_SERVICE));
     });
 
-    // DRM/KMS capture producer (opt-in `drm` feature): a dedicated thread + runtime that streams
-    // scanout frames to the user `--server` over the `_drm` service-scoped channel. Runs here
-    // because this process is the root service that already holds CAP_SYS_ADMIN for the in-process
-    // (direct-mode) libdrmtap read.
-    //
-    // Builder, like every other thread this feature starts: `thread::spawn` PANICS if the thread
-    // cannot be created (EAGAIN under a thread-count or memory limit), and here that panic would
-    // unwind out of `start_os_service` -- taking down the root service itself, for a feature whose
-    // failure should only cost DRM capture. Losing the producer leaves the consumer to fall back to
-    // PipeWire/X11, which is the same path a host without the feature takes.
-    #[cfg(feature = "drm")]
-    if let Err(err) = std::thread::Builder::new()
-        .name("drm-producer".into())
-        .spawn(|| {
-            crate::ipc::start_drm();
-        })
-    {
-        log::warn!(
-            "failed to spawn the drm capture producer thread: {err}; DRM capture is off for \
-             this boot and the consumer falls back to PipeWire/X11"
-        );
-    }
-
     let running = Arc::new(AtomicBool::new(true));
     let r = running.clone();
     let (mut display, mut xauth): (String, String) = ("".to_owned(), "".to_owned());
@@ -1169,19 +1362,34 @@ pub fn start_os_service() {
 
     let mut cm0 = false;
     let mut last_restart = Instant::now();
+    #[cfg(feature = "drm")]
+    let mut drm_capture = DrmCaptureSwitch::new();
     while running.load(Ordering::SeqCst) {
+        #[cfg(feature = "drm")]
+        if drm_capture.poll() {
+            log::info!(
+                "drm capture switched {}; restarting --server",
+                if drm_capture.on { "on" } else { "off" }
+            );
+            desktop = Desktop::default();
+            stop_server(&mut server);
+            stop_server(&mut user_server);
+            force_stop_server();
+        }
         desktop.refresh();
         update_active_user_lookup_cache(&desktop);
 
         // Duplicate logic here with should_start_server.
-        if desktop.username == "root" || desktop.is_login_wayland() {
+        let root_desktop = desktop.uses_service_environment().then_some(&desktop);
+        let root_session_changed = desktop.uid == "0" && sid != desktop.sid;
+        if root_desktop.is_some() || desktop.is_login_wayland() {
             // try kill subprocess "--server"
             stop_server(&mut user_server);
             // try start subprocess "--server"
-            // No need to check is_display_changed here.
+            // A switch between root logins needs a new server bound to the selected session.
             if should_start_server(
                 true,
-                false,
+                root_session_changed,
                 &mut uid,
                 &desktop,
                 &mut cm0,
@@ -1192,16 +1400,16 @@ pub fn start_os_service() {
                 // Run the login-screen --server as the active seat0 session user (the greeter
                 // account) rather than root, so the DRM capture GPU/EGL convert never loads the
                 // vendor GPU userspace in a privileged process. is_login_wayland() matches a GDM or
-                // SDDM Wayland greeter (is_gdm_user covers both), and desktop.uid is that greeter's
-                // uid, so this drops to whichever greeter owns seat0. A greeter is_gdm_user does not
-                // recognize (e.g. LightDM) never reaches this branch -- it takes the unprivileged
-                // else-branch below already. A genuine root graphical session (username=="root")
+                // SDDM Wayland greeter (is_gdm_user covers both) or a greetd one (tty_greeter), and
+                // desktop.uid is that greeter's uid, so this drops to whichever greeter owns seat0.
+                // A greeter neither recognizes (e.g. LightDM) never reaches this branch -- it takes
+                // the unprivileged else-branch below already. A genuine root graphical session (UID 0)
                 // has no lower uid to drop to, so it stays root. The whole branch is gated on the drm
-                // feature, so the drm-off build is upstream's single `start_server(None, ..)` line.
+                // feature and on allow-drm-capture. Only a root desktop supplies a session ID for terminals.
                 #[cfg(not(feature = "drm"))]
-                start_server(None, &mut server);
+                start_server(root_desktop, &mut server);
                 #[cfg(feature = "drm")]
-                if desktop.username != "root" && !desktop.uid.is_empty() {
+                if drm_capture_enabled() && root_desktop.is_none() && !desktop.uid.is_empty() {
                     start_server(Some(&desktop), &mut server);
                     // If dropping to the greeter uid did not produce a RUNNING server, fall back to a
                     // root --server so the login screen stays remotable instead of looping on a
@@ -1219,14 +1427,15 @@ pub fn start_os_service() {
                         start_server(None, &mut server);
                     }
                 } else {
-                    start_server(None, &mut server);
+                    start_server(root_desktop, &mut server);
                 }
             }
         } else if desktop.username != "" {
             // try kill subprocess "--server"
             stop_server(&mut server);
 
-            let is_display_changed = desktop.display != display || desktop.xauth != xauth;
+            let is_display_changed =
+                root_session_changed || desktop.display != display || desktop.xauth != xauth;
             display = desktop.display.clone();
             xauth = desktop.xauth.clone();
 
@@ -1268,6 +1477,88 @@ pub fn start_os_service() {
     log::info!("Exit");
 }
 
+/// Follows `allow-drm-capture` from the service loop. The `_drm` producer starts the first time it
+/// is on and then stays up; while the option is off `handle_drm_conn` refuses every peer.
+#[cfg(feature = "drm")]
+struct DrmCaptureSwitch {
+    on: bool,
+    producer_started: bool,
+}
+
+#[cfg(feature = "drm")]
+impl DrmCaptureSwitch {
+    fn new() -> Self {
+        Self {
+            on: drm_capture_enabled(),
+            producer_started: false,
+        }
+    }
+
+    /// Whether the option changed since the last call: every `--server` decided its paths at start.
+    fn poll(&mut self) -> bool {
+        let on = drm_capture_enabled();
+        let changed = on != self.on;
+        self.on = on;
+        if self.on && !self.producer_started {
+            self.producer_started = true;
+            // DRM/KMS capture producer (opt-in `drm` feature): a dedicated thread + runtime that
+            // streams scanout frames to the user `--server` over the `_drm` service-scoped channel.
+            // Runs here because this process is the root service that already holds CAP_SYS_ADMIN
+            // for the in-process (direct-mode) libdrmtap read.
+            //
+            // Builder, like every other thread this feature starts: `thread::spawn` PANICS if the
+            // thread cannot be created (EAGAIN under a thread-count or memory limit), and here that
+            // panic would unwind out of `start_os_service` -- taking down the root service itself,
+            // for a feature whose failure should only cost DRM capture. Losing the producer leaves
+            // the consumer to fall back to PipeWire/X11, which is the same path a host without the
+            // feature takes.
+            if let Err(err) = std::thread::Builder::new()
+                .name("drm-producer".into())
+                .spawn(|| {
+                    crate::ipc::start_drm();
+                })
+            {
+                log::warn!(
+                    "failed to spawn the drm capture producer thread: {err}; DRM capture is off \
+                     for this boot and the consumer falls back to PipeWire/X11"
+                );
+            }
+        }
+        changed
+    }
+}
+
+/// The service acts on `allow-drm-capture` from its own copy of the config, which only a non-root
+/// `--server` syncs. A root `--server` that applied a change to the option hands its config over
+/// itself, and so does the CLI, or the change never takes effect. The UI does not: `SyncConfig`
+/// carries the whole config, and a long-lived process may hold an older copy of the rest.
+#[cfg(feature = "drm")]
+pub async fn sync_drm_capture_to_service(was_on: bool) {
+    use crate::ipc::{connect_root_service, Data};
+    use hbb_common::config::Config2;
+    if !is_root() || drm_capture_enabled() == was_on {
+        return;
+    }
+    let result = async {
+        let mut conn = connect_root_service(1000).await?;
+        let config2 = crate::trusted_devices::config::update(Config2::get_for_sync).await?;
+        let configs = Box::new((Config::get(), config2));
+        conn.send(&Data::SyncConfig(Some(configs))).await?;
+        conn.next_timeout(1000).await
+    }
+    .await;
+    match result {
+        Ok(Some(Data::SyncConfig(None))) => {
+            log::info!("allow-drm-capture changed as root, config synced to the service")
+        }
+        Ok(Some(Data::SecurityConfigError(err))) => {
+            log::warn!("the service rejected the allow-drm-capture sync: {err}")
+        }
+        Ok(_) => log::warn!("the service did not confirm the allow-drm-capture sync"),
+        Err(err) => log::warn!("failed to sync allow-drm-capture to the service: {err}"),
+    }
+}
+
 #[inline]
 /// Returns the cached active `(uid, username)` snapshot when available.
 /// Callers that require a fresh seat0 lookup should call `get_values_of_seat0` directly.
@@ -1295,8 +1586,9 @@ pub fn get_active_userid_fresh() -> String {
     // A Wayland greeter owns seat0 while it is up and the DRM backend serves it, so a uid gate that
     // cannot see it rejects the greeter's own `--server`. `Desktop::refresh` reads it the same way.
     #[cfg(feature = "drm")]
-    return get_values_of_seat0_with_gdm_wayland(&[1])[0].clone();
-    #[cfg(not(feature = "drm"))]
+    if drm_capture_enabled() {
+        return get_values_of_seat0_with_gdm_wayland(&[1])[0].clone();
+    }
     get_values_of_seat0(&[1])[0].clone()
 }
 
@@ -2125,7 +2417,7 @@ DP-0 disconnected (normal left inverted right x axis y axis)
 }
 
 pub fn change_resolution_directly(name: &str, width: usize, height: usize) -> ResultType<()> {
-    Command::new("xrandr")
+    let child = Command::new("xrandr")
         .args(vec![
             "--output",
             name,
@@ -2133,6 +2425,7 @@ pub fn change_resolution_directly(name: &str, width: usize, height: usize) -> Re
             &format!("{}x{}", width, height),
         ])
         .spawn()?;
+    crate::server::CHILD_PROCESS.lock().unwrap().push(child);
     Ok(())
 }
 
@@ -2189,6 +2482,9 @@ mod desktop {
         pub home: String,
         pub dbus: String,
         pub wl_display: String,
+        /// `Class=greeter` with `Type=tty`, see `is_wayland_tty_greeter`.
+        #[cfg(feature = "drm")]
+        tty_greeter: bool,
     }
 
     impl Desktop {
@@ -2199,7 +2495,50 @@ mod desktop {
 
         #[inline]
         pub fn is_login_wayland(&self) -> bool {
+            #[cfg(feature = "drm")]
+            if self.tty_greeter && self.is_wayland() {
+                return true;
+            }
             super::is_gdm_user(&self.username) && self.protocol == DISPLAY_SERVER_WAYLAND
+        }
+
+        /// An empty session ID marks a privileged greeter and denies its terminal.
+        pub(super) fn root_server_session(&self) -> Option<&str> {
+            if self.uid != "0" {
+                return None;
+            }
+            if self.username.is_empty() || self.is_login_wayland() {
+                Some("")
+            } else {
+                Some(&self.sid)
+            }
+        }
+
+        pub(super) fn uses_service_environment(&self) -> bool {
+            self.uid == "0" && (self.username == "root" || self.is_login_wayland())
+        }
+
+        /// The greeter's compositor creates its socket after logind has registered the session,
+        /// so a greeter first seen without one is asked again on every refresh until it has one.
+        /// Every compositor variable is dropped, not only the x11 values guessed meanwhile: going
+        /// straight from a user session to the greeter keeps that session's WAYLAND_DISPLAY and
+        /// bus here, and an endpoint the greeter `--server` is handed is never searched past.
+        /// A display server forced to x11 is the operator's answer, so it is left alone, as
+        /// `IS_X11` does; one forced to Wayland agrees with the socket and is adopted.
+        #[cfg(feature = "drm")]
+        fn adopt_wayland_tty_greeter(&mut self) {
+            if self.tty_greeter
+                && !self.is_wayland()
+                && std::env::var("RUSTDESK_FORCED_DISPLAY_SERVER").as_deref()
+                    != Ok(DISPLAY_SERVER_X11)
+                && super::has_wayland_socket(&self.uid)
+            {
+                self.protocol = DISPLAY_SERVER_WAYLAND.to_owned();
+                self.display.clear();
+                self.xauth.clear();
+                self.wl_display.clear();
+                self.dbus.clear();
+            }
         }
 
         fn get_display_xauth_wayland(&mut self) {
@@ -2542,6 +2881,11 @@ mod desktop {
         /// late Wayland display discovery instead of repeating the full seat lookup.
         pub fn refresh(&mut self) {
             if !self.sid.is_empty() && is_active_and_seat0(&self.sid) {
+                #[cfg(feature = "drm")]
+                if self.tty_greeter {
+                    self.adopt_wayland_tty_greeter();
+                    return;
+                }
                 // Xwayland display and xauth may not be available in a short time after login.
                 // Avoid scanning processes on X11, where Xwayland discovery cannot provide any
                 // useful session information.
@@ -2566,6 +2910,16 @@ mod desktop {
             self.uid = seat0_values[1].clone();
             self.username = seat0_values[2].clone();
             self.protocol = get_display_server_of_session(&self.sid).into();
+            #[cfg(feature = "drm")]
+            if super::drm_capture_enabled() {
+                self.tty_greeter = super::is_tty_greeter_session(&self.sid);
+                if self.tty_greeter {
+                    // `Type=tty` names no display server, and the fallback above read this
+                    // service's own environment: only a compositor socket makes it Wayland.
+                    self.protocol = DISPLAY_SERVER_X11.to_owned();
+                }
+                self.adopt_wayland_tty_greeter();
+            }
             if self.is_login_wayland() {
                 self.display = "".to_owned();
                 self.xauth = "".to_owned();
@@ -2582,9 +2936,11 @@ mod desktop {
                 // greeter as `gdm-greeter`, which that helper does not match -- measured on the
                 // test host, where the greeter server therefore takes the branch below and gets a
                 // fully populated environment. This is for the display managers whose greeter user
-                // does match.
+                // does match, and for greetd's Wayland greeters (`adopt_wayland_tty_greeter`).
                 #[cfg(feature = "drm")]
-                self.get_home();
+                if super::drm_capture_enabled() {
+                    self.get_home();
+                }
                 return;
             }
 
@@ -2599,6 +2955,31 @@ mod desktop {
                 self.get_display_x11();
                 self.get_xauth_x11();
             }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn uid_zero_alias_binds_terminal_to_its_desktop() {
+            let session = |uid: &str, username: &str, protocol: &str| Desktop {
+                sid: "8".into(),
+                uid: uid.into(),
+                username: username.into(),
+                protocol: protocol.into(),
+                ..Desktop::default()
+            };
+            let admin = session("0", "desktop-admin", DISPLAY_SERVER_WAYLAND);
+            assert_eq!(admin.root_server_session(), Some("8"));
+            assert!(!admin.uses_service_environment());
+            assert!(session("0", "root", DISPLAY_SERVER_WAYLAND).uses_service_environment());
+            let user = session("1000", "root", DISPLAY_SERVER_X11);
+            assert_eq!(user.root_server_session(), None);
+            let greeter = session("0", "gdm", DISPLAY_SERVER_WAYLAND);
+            assert_eq!(greeter.root_server_session(), Some(""));
+            assert!(greeter.uses_service_environment());
         }
     }
 }
@@ -2967,24 +3348,6 @@ impl Drop for WallPaperRemover {
 #[inline]
 pub fn is_x11() -> bool {
     *IS_X11
-}
-
-#[inline]
-pub fn is_selinux_enforcing() -> bool {
-    match run_cmds("getenforce") {
-        Ok(output) => output.trim() == "Enforcing",
-        Err(_) => match run_cmds("sestatus") {
-            Ok(output) => {
-                for line in output.lines() {
-                    if line.contains("Current mode:") {
-                        return line.contains("enforcing");
-                    }
-                }
-                false
-            }
-            Err(_) => false,
-        },
-    }
 }
 
 /// Get the app ID for shortcuts inhibitor permission.

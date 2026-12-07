@@ -98,10 +98,7 @@ android {
     }
 
     defaultConfig {
-        // Свой идентификатор: приложение становится самостоятельным и может
-        // стоять рядом с официальным RustDesk, не конфликтуя с ним.
-        // namespace выше намеренно оставлен прежним — от него зависят имена
-        // классов в манифестах и package в 13 файлах Kotlin.
+        // TODO: Specify your own unique Application ID (https://developer.android.com/studio/build/application-id.html).
         applicationId "ru.jtek.remote"
         minSdkVersion 22
         targetSdkVersion 36

@@ -11,7 +11,6 @@ use crate::{
     tls::{get_cached_tls_accept_invalid_cert, get_cached_tls_type, upsert_tls_cache, TlsType},
     ResultType,
 };
-use anyhow::bail;
 use async_recursion::async_recursion;
 use bytes::{Bytes, BytesMut};
 use futures::{future::Either, SinkExt, StreamExt};
@@ -124,11 +123,6 @@ impl WsFramedStream {
         proxy_conf: Option<&Socks5Server>,
         ms_timeout: u64,
     ) -> ResultType<(WsStream, SocketAddr)> {
-        let tls_type = get_cached_tls_type(url);
-        let is_tls_type_cached = tls_type.is_some();
-        let tls_type = tls_type.unwrap_or(TlsType::Rustls);
-        let danger_accept_invalid_cert = get_cached_tls_accept_invalid_cert(&url);
-
         // BRANDING: свой сервер адресуется по IP, а check_ws для IP всегда
         // выбирает "ws" без шифрования. Между тем сигнальный и relay-порты
         // могут работать под TLS (флаги -tls-signal / -tls-relay), и тогда
@@ -164,6 +158,10 @@ impl WsFramedStream {
             );
         }
 
+        let tls_type = get_cached_tls_type(url);
+        let is_tls_type_cached = tls_type.is_some();
+        let tls_type = tls_type.unwrap_or(TlsType::Rustls);
+        let danger_accept_invalid_cert = get_cached_tls_accept_invalid_cert(&url);
         Self::try_connect(
             url,
             local_addr,
@@ -322,13 +320,15 @@ impl WsFramedStream {
                     );
                     if let tungstenite::Error::Http(response) = &e {
                         if response.status().is_redirection() {
-                            bail!(
+                            let message = format!(
                                 "WebSocket connection failed ({}). The server may not support WebSocket.",
                                 e
-                            )
+                            );
+                            return Err(anyhow::Error::new(e).context(message));
                         }
                     }
-                    bail!("WebSocket error: {}", e)
+                    let message = format!("WebSocket error: {e}");
+                    Err(anyhow::Error::new(e).context(message))
                 }
             },
         }
@@ -440,10 +440,10 @@ impl WsFramedStream {
                 Ok(msg) => msg,
                 Err(e) => {
                     log::error!("{}", e);
-                    return Some(Err(Error::new(
-                        ErrorKind::Other,
-                        format!("WebSocket protocol error: {}", e),
-                    )));
+                    return Some(Err(match e {
+                        tungstenite::Error::Io(err) => err,
+                        err => Error::new(ErrorKind::Other, err),
+                    }));
                 }
             };
 
