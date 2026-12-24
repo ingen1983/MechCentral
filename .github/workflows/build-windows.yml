@@ -345,12 +345,49 @@ jobs:
         if: env.UPLOAD_ARTIFACT == 'true'
         run: |
           sed -i '/dpiAware/d' res/manifest.xml
+          # Нагрузка встраивается в упаковщик через include_bytes! на этапе
+          # компиляции, а target/ в CI восстанавливается из кеша. Если cargo
+          # сочтёт крейт свежим, установщик унесёт прошлый data.bin: 24.12.2026
+          # файл был помечен 1.5.5, а внутри лежала 1.5.4. Убираем и блоб,
+          # и артефакты упаковщика, чтобы он собрался заново.
+          rm -f ./libs/portable/data.bin ./libs/portable/app_metadata.toml
+          cargo clean -p rustdesk-portable-packer
           pushd ./libs/portable
           pip3 install -r requirements.txt
           python3 ./generate.py -f ../../rustdesk/ -o . -e ../../rustdesk/rustdesk.exe
           popd
           mkdir -p ./SignOutput
           mv ./target/release/rustdesk-portable-packer.exe ./SignOutput/rustdesk-${{ env.VERSION }}-${{ matrix.job.arch }}${{ matrix.job.release-suffix }}.exe
+
+      - name: Verify installer payload
+        # Проверка end-to-end: версия нагрузки до упаковки и версия внутри
+        # готового установщика. Именно такая проверка поймала бы 24.12.2026,
+        # когда установщик унёс прошлую нагрузку.
+        if: env.UPLOAD_ARTIFACT == 'true'
+        shell: pwsh
+        run: |
+          $expected = "${{ env.VERSION }}"
+          $exe = "./SignOutput/rustdesk-$expected-${{ matrix.job.arch }}${{ matrix.job.release-suffix }}.exe"
+
+          $payload = "./rustdesk/rustdesk.exe"
+          if (-not (Test-Path $payload)) { Write-Error "Нет нагрузки для упаковки: $payload"; exit 1 }
+          $pv = (Get-Item $payload).VersionInfo.FileVersion
+          Write-Host "Версия нагрузки: $pv"
+          if ($pv -notlike "$expected*") { Write-Error "Нагрузка собрана неверно: $pv вместо $expected"; exit 1 }
+
+          if (-not (Test-Path $exe)) { Write-Error "Установщик не создан: $exe"; exit 1 }
+          $target = Join-Path $env:LOCALAPPDATA "rustdesk"
+          Remove-Item $target -Recurse -Force -ErrorAction SilentlyContinue
+          Start-Process -FilePath (Resolve-Path $exe) | Out-Null
+          $inner = Join-Path $target "rustdesk.exe"
+          $deadline = (Get-Date).AddSeconds(240)
+          while ((Get-Date) -lt $deadline -and -not (Test-Path $inner)) { Start-Sleep -Seconds 5 }
+          if (-not (Test-Path $inner)) { Write-Error "Установщик не распаковался за 240 секунд"; exit 1 }
+          $iv = (Get-Item $inner).VersionInfo.FileVersion
+          Write-Host "Версия внутри установщика: $iv"
+          Get-Process rustdesk -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+          if ($iv -notlike "$expected*") { Write-Error "В установщике $iv вместо $expected - упакована прошлая нагрузка"; exit 1 }
+          Write-Host "Проверка пройдена: установщик содержит $iv"
 
       - name: Add MSBuild to PATH
         uses: microsoft/setup-msbuild@6fb02220983dee41ce7ae257b6f4d8f9bf5ed4ce # v2
@@ -450,6 +487,9 @@ jobs:
         with:
           prerelease: true
           tag_name: ${{ env.TAG_NAME }}
+          # Имена файлов не меняются между сборками, поэтому перезапись нужна:
+          # иначе релиз сохранит прежние rustdesk-1.5.5-*.exe и *.msi.
+          overwrite_files: true
           files: |
             ./SignOutput/rustdesk-*.msi
             ./SignOutput/rustdesk-*.exe
