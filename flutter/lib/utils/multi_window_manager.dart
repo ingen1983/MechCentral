@@ -8,6 +8,7 @@ import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/common.dart';
 import 'package:flutter_hbb/main.dart';
 import 'package:flutter_hbb/models/input_model.dart';
+import 'package:flutter_hbb/models/platform_model.dart';
 
 /// must keep the order
 // ignore: constant_identifier_names
@@ -256,8 +257,16 @@ class RustDeskMultiWindowManager {
     final msg = jsonEncode(params);
 
     // separate window for file transfer is not supported
+    //
+    // BRANDING: подключение к другому устройству открывается в отдельном окне,
+    // а не вкладкой, — так два сеанса видно одновременно. Опция
+    // enable-open-new-connections-in-tabs (Настройки -> Общие) остаётся рабочей:
+    // при явном «Y» поведение возвращается к вкладкам.
+    final openInTabsOption =
+        bind.mainGetLocalOption(key: kOptionOpenNewConnInTabs);
     bool openInTabs = type != WindowType.RemoteDesktop ||
-        mainGetLocalBoolOptionSync(kOptionOpenNewConnInTabs);
+        (openInTabsOption.isNotEmpty &&
+            option2bool(kOptionOpenNewConnInTabs, openInTabsOption));
 
     if (windows.length > 1 || !openInTabs) {
       for (final windowId in windows) {
