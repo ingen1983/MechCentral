@@ -128,6 +128,23 @@ jobs:
           flutter-version: ${{ matrix.job.arch == 'aarch64' && env.FLUTTER_WINDOWS_ARM_VERSION || env.FLUTTER_VERSION }}
           architecture: x64
 
+      - name: Add flutter to PATH
+        # Образ windows-2022 больше не содержит предустановленного Flutter, а действие
+        # добавляет путь в POSIX-виде (/c/hostedtoolcache/...), который следующие шаги
+        # под pwsh не находят: flutter doctor падает с "not recognized".
+        # Раньше это маскировалось системным PATH образа, теперь нужно явно.
+        if: ${{ runner.os == 'Windows' }}
+        shell: pwsh
+        run: |
+          $root = "${{ steps.flutter.outputs['CACHE-PATH'] }}"
+          if (-not $root) { $root = $env:FLUTTER_ROOT }
+          Write-Host "Flutter root: $root"
+          if (-not (Test-Path "$root\bin\flutter.bat")) {
+            Write-Error "flutter.bat not found under $root"
+            exit 1
+          }
+          "$root\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
       - name: Force arm64 Dart SDK + engine
         # The x64 SDK subosito installs bundles an x64 Dart with a matching engine-dart-sdk.stamp,
         # so update_dart_sdk.ps1 short-circuits (stamp matches -> return) and keeps x64 Dart;
