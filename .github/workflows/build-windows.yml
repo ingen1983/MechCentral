@@ -118,32 +118,40 @@ jobs:
 
       - name: Install flutter
         id: flutter
-        # arm64 builds with FLUTTER_WINDOWS_ARM_VERSION (>=3.44); x64 stays on FLUTTER_VERSION.
-        # subosito only ships an x64 Windows SDK (Flutter's release manifest lists x64 only),
-        # so it installs x64 on both arches. The arm64 runner re-bootstraps Dart to arm64 in
-        # the next step.
-        uses: subosito/flutter-action@2783a3f08e1baf891508463f8c6653c258246225  # v2.12.0; https://github.com/subosito/flutter-action/issues/277
-        with:
-          channel: "stable"
-          flutter-version: ${{ matrix.job.arch == 'aarch64' && env.FLUTTER_WINDOWS_ARM_VERSION || env.FLUTTER_VERSION }}
-          architecture: x64
-
-      - name: Add flutter to PATH
-        # Образ windows-2022 больше не содержит предустановленного Flutter, а действие
-        # добавляет путь в POSIX-виде (/c/hostedtoolcache/...), который следующие шаги
-        # под pwsh не находят: flutter doctor падает с "not recognized".
-        # Раньше это маскировалось системным PATH образа, теперь нужно явно.
-        if: ${{ runner.os == 'Windows' }}
+        # Образ windows-2022 лишился утилиты unzip, поэтому subosito/flutter-action
+        # скачивает SDK, но распаковать не может:
+        #   setup.sh: line 52: unzip: command not found
+        # Шаг при этом завершается успешно, а flutter остаётся неустановленным —
+        # дальше "flutter doctor" падает с "not recognized".
+        # Ставим SDK сами через .NET: распаковка не зависит от утилит образа.
         shell: pwsh
         run: |
-          $root = "${{ steps.flutter.outputs['CACHE-PATH'] }}"
-          if (-not $root) { $root = $env:FLUTTER_ROOT }
-          Write-Host "Flutter root: $root"
+          $ProgressPreference = 'SilentlyContinue'
+          $ver = "${{ matrix.job.arch == 'aarch64' && env.FLUTTER_WINDOWS_ARM_VERSION || env.FLUTTER_VERSION }}"
+          $root = "C:\hostedtoolcache\windows\flutter\stable-$ver-x64"
+          if (-not (Test-Path "$root\bin\flutter.bat")) {
+            Write-Host "Installing Flutter $ver into $root"
+            New-Item -ItemType Directory -Force -Path $root | Out-Null
+            $zip = "$env:RUNNER_TEMP\flutter-$ver.zip"
+            Invoke-WebRequest -Uri "https://storage.googleapis.com/flutter_infra_release/releases/stable/windows/flutter_windows_$ver-stable.zip" -OutFile $zip
+            $tmp = "$env:RUNNER_TEMP\flutter-extract"
+            Remove-Item $tmp -Recurse -Force -ErrorAction SilentlyContinue
+            Add-Type -AssemblyName System.IO.Compression.FileSystem
+            [IO.Compression.ZipFile]::ExtractToDirectory($zip, $tmp)
+            Copy-Item -Path "$tmp\flutter\*" -Destination $root -Recurse -Force
+            Remove-Item $zip -Force
+            Remove-Item $tmp -Recurse -Force
+          } else {
+            Write-Host "Flutter $ver already present in $root"
+          }
           if (-not (Test-Path "$root\bin\flutter.bat")) {
             Write-Error "flutter.bat not found under $root"
             exit 1
           }
           "$root\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          "FLUTTER_ROOT=$root" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "CACHE-PATH=$root" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          & "$root\bin\flutter.bat" --version
 
       - name: Force arm64 Dart SDK + engine
         # The x64 SDK subosito installs bundles an x64 Dart with a matching engine-dart-sdk.stamp,
